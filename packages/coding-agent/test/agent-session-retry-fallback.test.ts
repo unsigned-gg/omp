@@ -5368,7 +5368,9 @@ describe("AgentSession retry fallback", () => {
 		const settings = Settings.isolated({
 			"compaction.enabled": false,
 			"retry.baseDelayMs": 1,
-			"retry.maxRetries": 1,
+			// Enter fallback selection directly; the first socket-drop retry otherwise
+			// stays on the primary and never exercises the candidate window check.
+			"retry.maxRetries": 0,
 			"retry.fallbackChains": {
 				default: [`${smallFallback.provider}/${smallFallback.id}`, `${largeFallback.provider}/${largeFallback.id}`],
 			},

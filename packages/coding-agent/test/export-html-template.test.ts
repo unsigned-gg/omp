@@ -183,7 +183,13 @@ describe("HTML export template", () => {
 		expect(await Bun.file(staleAssetPath).exists()).toBe(false);
 
 		const packDir = path.join(tempRoot, "production-package");
-		await Bun.write(path.join(packDir, "package.json"), Bun.file(path.join(packageDir, "package.json")));
+		const packageJson = await Bun.file(path.join(packageDir, "package.json")).json();
+		const workspaceJson = await Bun.file(path.resolve(packageDir, "../../package.json")).json();
+		// Packing outside the workspace still needs its catalog to resolve catalog: dependencies.
+		await Bun.write(
+			path.join(packDir, "package.json"),
+			JSON.stringify({ ...packageJson, workspaces: { catalog: workspaceJson.workspaces.catalog } }),
+		);
 		await Bun.write(path.join(packDir, "bun.lock"), Bun.file(path.resolve(packageDir, "../../bun.lock")));
 		for (const entry of await fs.promises.readdir(productionBundleDir)) {
 			await Bun.write(path.join(packDir, "dist", entry), Bun.file(path.join(productionBundleDir, entry)));

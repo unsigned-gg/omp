@@ -4,19 +4,19 @@
  *
  * The bash tool executes through the natives brush shell, which `fork`/`exec`s
  * external commands and therefore hands every inheritable descriptor to them
- * (the same property pinned by `config-value-fd-inheritance.test.ts`). Bun's
- * `fs.open*` omits `O_CLOEXEC` where libuv adds it, so before #13224 a command
+ * (the same property pinned by `config-value-fd-inheritance.test.ts`). Older Bun's
+ * `fs.open*` omitted `O_CLOEXEC` where libuv adds it, so before #13224 a command
  * — or any daemon it started — held a writable handle to the session it was
  * launched from for its whole life.
  *
  * Oracle: list the child's descriptor table. `sh -c` is required — a bare `ls`
  * resolves to an in-process builtin, whose `$$` is omp itself. A deliberately
- * inheritable control descriptor (the exact `fs.openSync(path, "a")` the
- * pre-fix writer used) runs in the same child so the assertions cannot pass
- * vacuously. /proc makes this Linux-only; the helper's flag handling is
+ * inheritable control descriptor runs in the same child so the assertions cannot
+ * pass vacuously. /proc makes this Linux-only; the helper's flag handling is
  * covered on every platform by `packages/utils/test/fs-open.test.ts`.
  */
 import { afterAll, expect, test } from "bun:test";
+import { dlopen, FFIType } from "bun:ffi";
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
@@ -57,6 +57,23 @@ test.skipIf(process.platform !== "linux")("bash tool children never inherit sess
 
 	let output = "";
 	try {
+		// Newer Bun opens files close-on-exec too. Explicitly make only the
+		// control inheritable so the negative assertions keep their positive control.
+		const symbols = { fcntl: { args: [FFIType.i32, FFIType.i32, FFIType.i32], returns: FFIType.i32 } } as const;
+		const libc = (() => {
+			try {
+				return dlopen("libc.so.6", symbols);
+			} catch {
+				return dlopen("libc.so", symbols);
+			}
+		})();
+		try {
+			const flags = libc.symbols.fcntl(controlFd, 1 /* F_GETFD */, 0);
+			expect(flags).toBeGreaterThanOrEqual(0);
+			expect(libc.symbols.fcntl(controlFd, 2 /* F_SETFD */, flags & ~1 /* FD_CLOEXEC */)).toBe(0);
+		} finally {
+			libc.close();
+		}
 		await new Shell().run({ command: "sh -c 'ls -l /proc/$$/fd'", cwd: root }, (_err, chunk) => {
 			output += chunk;
 		});
