@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, setSystemTime, test, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -37,7 +37,6 @@ describe("AuthStorage OAuth refresh race", () => {
 
 	afterEach(async () => {
 		vi.restoreAllMocks();
-		setSystemTime();
 		oauthUtils.unregisterOAuthProviders("auth-storage-oauth-refresh-race-test");
 		store?.close();
 		store = null;
@@ -127,14 +126,13 @@ describe("AuthStorage OAuth refresh race", () => {
 		// refresh token to our snapshot will therefore see the SAME stale token
 		// and fall through to the disable. We then race a peer rotation into the
 		// window between the pre-check and the CAS, which the CAS must detect.
-		vi.spyOn(oauthUtils, "getOAuthApiKey").mockImplementation(async (provider, creds) => {
-			const credential = creds[provider];
+		vi.spyOn(oauthUtils, "refreshOAuthToken").mockImplementation(async (_provider, credential) => {
 			if (credential?.refresh === "stale-refresh") {
 				throw new Error(
 					'HTTP 400 invalid_grant {"error":"invalid_grant","error_description":"Refresh token not found or invalid"}',
 				);
 			}
-			return { newCredentials: credential!, apiKey: credential!.access };
+			return credential;
 		});
 
 		const sharedStore = store;
@@ -188,7 +186,7 @@ describe("AuthStorage OAuth refresh race", () => {
 			},
 		]);
 
-		vi.spyOn(oauthUtils, "getOAuthApiKey").mockImplementation(async () => {
+		vi.spyOn(oauthUtils, "refreshOAuthToken").mockImplementation(async () => {
 			throw new Error('invalid_grant {"error":"invalid_grant"}');
 		});
 
@@ -761,9 +759,9 @@ describe("AuthStorage OAuth refresh race", () => {
 
 	test("does not persist a refresh when durable lease ownership is lost before CAS update", async () => {
 		if (!authStorage || !store) throw new Error("test setup failed");
+		const leasedStore = store;
 
-		const now = Date.parse("2026-07-10T12:00:00.000Z");
-		setSystemTime(new Date(now));
+		const now = Date.now();
 		await authStorage.credentials.set("unit-oauth-lease-update", [
 			{
 				type: "oauth",
@@ -777,6 +775,7 @@ describe("AuthStorage OAuth refresh race", () => {
 		const credentialId = storedBefore[0]!.id;
 		const stealLease = store.tryAcquireCredentialRefreshLease?.bind(store);
 		if (!stealLease) throw new Error("test store does not support refresh leases");
+		const leaseAcquisitions = vi.spyOn(store, "tryAcquireCredentialRefreshLease");
 		const updateSpy = vi.spyOn(store, "tryUpdateAuthCredentialIfMatches");
 
 		const result = await authStorage.oauth.refreshStored("unit-oauth-lease-update", {
@@ -785,7 +784,9 @@ describe("AuthStorage OAuth refresh race", () => {
 			refresh: async credential => {
 				// Keep the credential row bytes unchanged while expiring owner A's
 				// lease. A non-lease-fenced final CAS would still persist this token.
-				setSystemTime(new Date(now + 16_000));
+				const owner = leaseAcquisitions.mock.calls.at(-1)?.[1];
+				if (!owner) throw new Error("refresh did not acquire a lease");
+				expect(leasedStore.renewCredentialRefreshLease?.(credentialId, owner, Date.now() - 1)).toBe(true);
 				expect(stealLease(credentialId, "peer-owner", now + 31_000)).toBe(true);
 				return {
 					...credential,
@@ -815,9 +816,9 @@ describe("AuthStorage OAuth refresh race", () => {
 
 	test("does not terminal-disable a credential when durable lease ownership is lost before CAS disable", async () => {
 		if (!authStorage || !store) throw new Error("test setup failed");
+		const leasedStore = store;
 
-		const now = Date.parse("2026-07-10T12:30:00.000Z");
-		setSystemTime(new Date(now));
+		const now = Date.now();
 		await authStorage.credentials.set("unit-oauth-lease-disable", [
 			{
 				type: "oauth",
@@ -831,6 +832,7 @@ describe("AuthStorage OAuth refresh race", () => {
 		const credentialId = storedBefore[0]!.id;
 		const stealLease = store.tryAcquireCredentialRefreshLease?.bind(store);
 		if (!stealLease) throw new Error("test store does not support refresh leases");
+		const leaseAcquisitions = vi.spyOn(store, "tryAcquireCredentialRefreshLease");
 		const disableSpy = vi.spyOn(store, "tryDisableAuthCredentialIfMatches");
 
 		const result = await authStorage.oauth.refreshStored("unit-oauth-lease-disable", {
@@ -839,7 +841,9 @@ describe("AuthStorage OAuth refresh race", () => {
 			refresh: async () => {
 				// The row still contains the same stale refresh token. Only the lease
 				// fence distinguishes stale owner A from the current row owner.
-				setSystemTime(new Date(now + 16_000));
+				const owner = leaseAcquisitions.mock.calls.at(-1)?.[1];
+				if (!owner) throw new Error("refresh did not acquire a lease");
+				expect(leasedStore.renewCredentialRefreshLease?.(credentialId, owner, Date.now() - 1)).toBe(true);
 				expect(stealLease(credentialId, "peer-owner", now + 31_000)).toBe(true);
 				throw new Error('HTTP 400 invalid_grant {"error":"invalid_grant"}');
 			},
@@ -868,8 +872,7 @@ describe("AuthStorage OAuth refresh race", () => {
 	test("refreshes an expired stored credential even when it mismatches the observed copy", async () => {
 		if (!authStorage || !store) throw new Error("test setup failed");
 
-		const now = Date.parse("2026-07-10T13:00:00.000Z");
-		setSystemTime(new Date(now));
+		const now = Date.now();
 		await authStorage.credentials.set("unit-oauth-observed-mismatch-expired", [
 			{
 				type: "oauth",
@@ -919,8 +922,7 @@ describe("AuthStorage OAuth refresh race", () => {
 	test("adopts a fresh stored credential without refreshing when it mismatches the observed copy", async () => {
 		if (!authStorage || !store) throw new Error("test setup failed");
 
-		const now = Date.parse("2026-07-10T13:30:00.000Z");
-		setSystemTime(new Date(now));
+		const now = Date.now();
 		await authStorage.credentials.set("unit-oauth-observed-mismatch-fresh", [
 			{
 				type: "oauth",
